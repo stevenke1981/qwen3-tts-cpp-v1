@@ -1,4 +1,8 @@
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use axum::{
     Json,
@@ -6,7 +10,7 @@ use axum::{
     extract::{Multipart, State},
     http::{Response, header},
 };
-use tokio::{fs::OpenOptions, io::AsyncWriteExt, time::timeout};
+use tokio::{fs::OpenOptions, io::AsyncWriteExt, sync::OwnedSemaphorePermit, time::timeout};
 use uuid::Uuid;
 
 use crate::{
@@ -25,6 +29,7 @@ pub async fn speech(
     State(state): State<AppState>,
     Json(request): Json<SpeechRequest>,
 ) -> Result<Response<Body>, AppError> {
+    let permit = acquire_admission(&state).await?;
     validate_model(&state, request.model.as_deref())?;
     let params = SynthesisParams::validate(
         &state.config,
@@ -38,61 +43,77 @@ pub async fn speech(
     )?;
     let voice = request.voice.as_deref().unwrap_or("default");
     let reference = resolve_named_voice(&state, voice)?;
-    run_job(state, params, reference.as_deref()).await
+    run_job(state, params, reference.as_deref(), permit).await
 }
 
 pub async fn voice_clone(
     State(state): State<AppState>,
     multipart: Multipart,
 ) -> Result<Response<Body>, AppError> {
-    let parsed = parse_clone_multipart(&state, multipart).await?;
+    let permit = acquire_admission(&state).await?;
+    let parsed = timeout(
+        state.config.request_timeout,
+        parse_clone_multipart(&state, multipart),
+    )
+    .await
+    .map_err(|_| AppError::BackendTimeout)??;
     let CloneMultipart {
         reference,
         model,
         params,
     } = parsed;
     validate_model(&state, model.as_deref())?;
-    run_job(state, params, Some(&reference.path)).await
+    run_job(state, params, Some(&reference.path), permit).await
+}
+
+async fn acquire_admission(state: &AppState) -> Result<OwnedSemaphorePermit, AppError> {
+    timeout(
+        state.config.queue_timeout,
+        state.admission.clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| AppError::QueueTimeout)?
+    .map_err(|_| AppError::BackendUnavailable("gateway is shutting down".into()))
 }
 
 async fn run_job(
     state: AppState,
     params: SynthesisParams,
     reference: Option<&Path>,
+    permit: OwnedSemaphorePermit,
 ) -> Result<Response<Body>, AppError> {
-    let permit = timeout(
-        state.config.queue_timeout,
-        state.jobs.clone().acquire_owned(),
-    )
-    .await
-    .map_err(|_| AppError::QueueTimeout)?
-    .map_err(|_| AppError::Internal("job semaphore is closed".into()))?;
-
     let request_id = Uuid::new_v4().to_string();
     tracing::info!(%request_id, chars = params.input.chars().count(), "starting synthesis");
     let result = timeout(
         state.config.request_timeout,
-        process::synthesize(&state.config, &params, reference),
+        process::synthesize(&state.config, &state.worker, &params, reference, permit),
     )
     .await
     .map_err(|_| AppError::BackendTimeout)?;
-    drop(permit);
     let generated = result?;
+    let format = generated.format;
+    let streaming = generated.streaming;
+    let meta = generated.meta;
 
     Response::builder()
         .status(200)
-        .header(header::CONTENT_TYPE, generated.format.content_type())
+        .header(header::CONTENT_TYPE, format.content_type())
         .header(
             header::CONTENT_DISPOSITION,
-            format!(
-                "inline; filename=\"speech.{}\"",
-                generated.format.extension()
-            ),
+            format!("inline; filename=\"speech.{}\"", format.extension()),
         )
         .header("x-tts-model", state.config.model_id.as_str())
-        .header("x-tts-backend", "qwen3-tts.cpp-cli")
+        .header("x-tts-backend", "qwen3-tts.cpp-worker")
+        .header(
+            "x-tts-streaming",
+            if streaming { "pcm" } else { "buffered" },
+        )
+        .header("x-tts-queue-wait-ms", meta.queue_wait_ms.to_string())
+        .header("x-tts-synthesis-ms", meta.synthesis_ms.to_string())
+        .header("x-tts-sample-rate", meta.sample_rate.to_string())
+        .header("x-tts-sample-count", meta.sample_count.to_string())
         .header("x-request-id", request_id)
-        .body(Body::from(generated.bytes))
+        .body(generated.body)
         .map_err(|error| AppError::Internal(error.to_string()))
 }
 
@@ -103,13 +124,21 @@ fn resolve_named_voice(state: &AppState, voice: &str) -> Result<Option<PathBuf>,
     if !valid_voice_id(voice) {
         return Err(AppError::BadRequest("invalid voice ID".into()));
     }
-    let path = state.config.voices_dir.join(format!("{voice}.wav"));
-    if !path.is_file() {
+    confined_voice_path(&state.config.voices_dir, voice).map(Some)
+}
+
+fn confined_voice_path(voices_dir: &Path, voice: &str) -> Result<PathBuf, AppError> {
+    let root = fs::canonicalize(voices_dir)
+        .map_err(|_| AppError::BackendUnavailable("voices directory is unavailable".into()))?;
+    let candidate = voices_dir.join(format!("{voice}.wav"));
+    let path = fs::canonicalize(candidate)
+        .map_err(|_| AppError::BadRequest(format!("unknown voice '{voice}'; query /v1/voices")))?;
+    if !root.is_dir() || !path.starts_with(&root) || !path.is_file() {
         return Err(AppError::BadRequest(format!(
             "unknown voice '{voice}'; query /v1/voices"
         )));
     }
-    Ok(Some(path))
+    Ok(path)
 }
 
 struct CloneMultipart {
@@ -132,10 +161,11 @@ async fn parse_clone_multipart(
     let mut top_k = None;
     let mut max_tokens = None;
     let mut repetition_penalty = None;
+    let idle_timeout = state.config.worker_connect_timeout;
 
-    while let Some(mut field) = multipart
-        .next_field()
+    while let Some(mut field) = timeout(idle_timeout, multipart.next_field())
         .await
+        .map_err(|_| AppError::Multipart("multipart upload idle timeout".into()))?
         .map_err(|error| AppError::Multipart(error.to_string()))?
     {
         let name = field.name().unwrap_or_default().to_owned();
@@ -162,9 +192,9 @@ async fn parse_clone_multipart(
                     .write(true)
                     .open(&upload.path)
                     .await?;
-                while let Some(chunk) = field
-                    .chunk()
+                while let Some(chunk) = timeout(idle_timeout, field.chunk())
                     .await
+                    .map_err(|_| AppError::Multipart("multipart upload idle timeout".into()))?
                     .map_err(|error| AppError::Multipart(error.to_string()))?
                 {
                     upload.size = upload.size.saturating_add(chunk.len() as u64);
@@ -181,16 +211,23 @@ async fn parse_clone_multipart(
                 reference = Some(upload);
             }
             "input" | "text" => {
-                input = Some(read_text(field, state.config.max_text_chars * 4).await?)
+                input = Some(read_text(field, state.config.max_text_chars * 4, idle_timeout).await?)
             }
-            "model" => model = Some(read_text(field, 128).await?),
-            "response_format" => response_format = read_text(field, 16).await?.parse()?,
-            "speed" => speed = Some(parse_field(field, "speed").await?),
-            "temperature" => temperature = Some(parse_field(field, "temperature").await?),
-            "top_k" => top_k = Some(parse_field(field, "top_k").await?),
-            "max_tokens" => max_tokens = Some(parse_field(field, "max_tokens").await?),
+            "model" => model = Some(read_text(field, 128, idle_timeout).await?),
+            "response_format" => {
+                response_format = read_text(field, 16, idle_timeout).await?.parse()?
+            }
+            "speed" => speed = Some(parse_field(field, "speed", idle_timeout).await?),
+            "temperature" => {
+                temperature = Some(parse_field(field, "temperature", idle_timeout).await?)
+            }
+            "top_k" => top_k = Some(parse_field(field, "top_k", idle_timeout).await?),
+            "max_tokens" => {
+                max_tokens = Some(parse_field(field, "max_tokens", idle_timeout).await?)
+            }
             "repetition_penalty" => {
-                repetition_penalty = Some(parse_field(field, "repetition_penalty").await?)
+                repetition_penalty =
+                    Some(parse_field(field, "repetition_penalty", idle_timeout).await?)
             }
             _ => tracing::debug!(field = %name, "ignoring unsupported multipart field"),
         }
@@ -219,11 +256,12 @@ async fn parse_clone_multipart(
 async fn parse_field<T>(
     field: axum::extract::multipart::Field<'_>,
     name: &str,
+    idle_timeout: Duration,
 ) -> Result<T, AppError>
 where
     T: std::str::FromStr,
 {
-    read_text(field, 32)
+    read_text(field, 32, idle_timeout)
         .await?
         .parse()
         .map_err(|_| AppError::BadRequest(format!("{name} has an invalid value")))
@@ -232,10 +270,11 @@ where
 async fn read_text(
     field: axum::extract::multipart::Field<'_>,
     max_bytes: usize,
+    idle_timeout: Duration,
 ) -> Result<String, AppError> {
-    let value = field
-        .text()
+    let value = timeout(idle_timeout, field.text())
         .await
+        .map_err(|_| AppError::Multipart("multipart upload idle timeout".into()))?
         .map_err(|error| AppError::Multipart(error.to_string()))?;
     if value.len() > max_bytes {
         return Err(AppError::BadRequest(format!(
@@ -292,5 +331,20 @@ mod tests {
         assert_eq!(safe_file_name(r"C:\\temp\\voice.wav").unwrap(), "voice.wav");
         assert!(validate_extension("voice.mp3").is_ok());
         assert!(validate_extension("voice.exe").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_named_voice_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let voices = root.path().join("voices");
+        fs::create_dir(&voices).unwrap();
+        let outside = root.path().join("outside.wav");
+        fs::write(&outside, b"not audio").unwrap();
+        symlink(&outside, voices.join("escaped.wav")).unwrap();
+
+        assert!(confined_voice_path(&voices, "escaped").is_err());
     }
 }

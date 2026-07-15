@@ -8,7 +8,7 @@ Build and maintain a secure, reproducible Qwen3-TTS service using a GGML/GGUF C+
 2. Never allow API callers to choose filesystem paths, executable paths, or model paths.
 3. Keep model and voice mounts read-only in runtime containers.
 4. Default to one synthesis job at a time. Increase concurrency only after memory tests.
-5. Do not claim streaming support while the selected C++ upstream is CLI-only.
+5. Do not claim generation-time or first-audio streaming while the selected C++ upstream returns only a complete waveform; distinguish bounded PCM transport chunks from incremental synthesis.
 6. Keep the official Qwen model license and the selected C++ runtime license separate.
 7. Pin upstream commits and base-image digests before production release.
 8. Do not commit model weights, reference voices, API keys, or generated audio.

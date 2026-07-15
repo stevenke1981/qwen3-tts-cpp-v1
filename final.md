@@ -1,43 +1,61 @@
 # Final Delivery
 
 ## Delivered
-A complete V1 development package for wrapping Qwen3-TTS in a whisper.cpp-like local deployment architecture:
-- GGML/GGUF C++ inference adapter.
-- Rust Axum gateway.
-- CPU and CUDA Docker builds.
-- Model conversion tool image.
-- OpenAI-style speech API and custom voice-clone API.
-- Security limits, output conversion, tests, OpenAPI, and agent documentation.
 
-## Validation status — 2026-07-14
+V2 replaces per-request CLI execution with a repo-owned persistent C++ worker:
 
-The package was verified on Windows 10 with Rust 1.96, WSLC 2.9.3.0, and an RTX 3070 Ti:
+- One `Qwen3TTS` model instance per container.
+- Versioned, bounded Unix-socket protocol.
+- One inference thread and bounded C++ request queue.
+- PCM META/chunk/DONE/error frames and chunked HTTP PCM responses.
+- Rust gateway admission covering multipart upload, normalization, worker wait,
+  and response delivery.
+- Bounded response channels with an idle watchdog for stalled clients.
+- CPU/OpenBLAS and NVIDIA CUDA images with supervised worker/gateway lifecycle.
+- Canonical named-voice confinement, bounded reference decode, generic external
+  backend errors, and socket ownership-safe cleanup.
 
-- Rust formatting, Clippy with warnings denied, 5 unit tests, and release build passed.
-- Model-tools, CPU, and CUDA images were built from a pinned C++ commit and digest-pinned base images.
-- The public 0.6B Base model was downloaded and converted to both required GGUF files.
-- CPU and CUDA each generated a valid 5.096875-second Chinese PCM16 mono 24 kHz WAV.
-- CUDA selected `CUDA0` for both transformer and decoder.
-- Gateway readiness, authentication, speech, voice traversal rejection, and success-path temporary cleanup passed.
+## Verification — 2026-07-15
 
-Final image IDs:
+- Windows Rust format, Clippy with warnings denied, and 9 tests passed.
+- Linux release Rust tests passed 10/10 in the image builders, including the
+  symlink-escape regression test.
+- C++ worker/CLI compiled in CPU and CUDA builders; protocol ctest passed 1/1.
+- Package required files, YAML, shell syntax, PowerShell syntax, and diff
+  whitespace checks passed.
+- Final CPU queue smoke: two concurrent requests, both HTTP 200 and 244,650-byte
+  PCM; peak queue depth 1; active worker observed; model loaded once.
+- Final CUDA smoke: HTTP 200 and 244,650-byte PCM in 7.280 s; transformer and
+  decoder both selected CUDA0; model loaded once.
 
-- `qwen3-tts-model-tools:v1`: `sha256:558403c1d8c32a419fced02aa6f794e0ede3234844e2ee20464fb717b356880e`.
-- `qwen3-tts-cpp:v1-cpu`: `sha256:83d05c50e33cf1c812e5bd7f6cdf4fe2bfa0c44e438df95e8450ed4417103205`.
-- `qwen3-tts-cpp:v1-cuda`: `sha256:99977fd03edc2f2dfbd33b56f654aa350eff54d815ce6c0cb814f1866ee0ae63`.
+Final images:
 
-Docker Compose hardening, voice-clone/error/timeout cleanup matrices, all format/speed combinations, k6, official Python parity, and perceptual review remain unexecuted and are detailed in `test.md`.
+- `qwen3-tts-cpp:v2-cpu` —
+  `sha256:3c2e4b88aa7091feb759b8e38e98806da74b635aaf0de687762a834f510c8dd8`
+- `qwen3-tts-cpp:v2-cuda` —
+  `sha256:ee329ef93ff0c3f1aa0d7a397a220b08fbac3b097ff6b68afd343ff0dfa9c7eb`
 
-## Architectural decision
-V1 wraps the current CLI because it is the smallest viable C++ path. It does not pretend that a CLI-per-request service is equivalent to whisper-server. The highest-priority V2 task is a persistent C++ worker that loads the model once.
+## Honest streaming boundary
 
-## Release gate
-Do not publish a production image until:
-1. The pinned upstream C++ commit receives a full source review.
-2. The upstream publishes or confirms a license for the intended redistribution.
-3. Docker Compose hardening and the remaining test matrix pass.
-4. Voice cloning is protected by consent and abuse controls.
+The worker and gateway transport the completed waveform as bounded PCM chunks.
+Pinned upstream still returns audio only after transformer generation and
+vocoder decode finish, so this is not generation-time streaming and does not
+reduce first-audio latency. In-flight upstream synthesis also cannot yet be
+hard-cancelled; a disconnected client stops delivery, while the current model
+call finishes internally.
 
-## Git delivery status
+## Remaining release gates
 
-This directory was supplied without a `.git` directory. `git rev-parse`, remote lookup, and branch lookup therefore fail with `fatal: not a git repository`; no existing remote or branch can be inferred safely. No commit or push was performed.
+- The pinned community C++ upstream has no explicit license at the verified
+  commit; do not redistribute compiled images until licensing is confirmed.
+- Full voice-clone error/timeout matrix, all format/speed combinations, k6,
+  Python parity, and perceptual quality review remain follow-up validation.
+- The C++ accept loop reads one newly accepted local client synchronously with a
+  10-second receive timeout. The socket is local mode `0600`, but a future
+  protocol revision should remove this head-of-line window.
+
+## Git delivery
+
+The V2 change is delivered on `agent/v2-persistent-worker` to the configured
+public GitHub repository. The final task response records the exact commit and
+remote URL.

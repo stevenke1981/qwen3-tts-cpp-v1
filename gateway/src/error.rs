@@ -87,9 +87,25 @@ impl IntoResponse for AppError {
             ),
         };
 
+        let public_message = match &self {
+            Self::BackendUnavailable(_) => "TTS backend is unavailable".to_owned(),
+            Self::BackendFailed(_) => "TTS backend failed".to_owned(),
+            Self::Config(_) | Self::Io(_) | Self::Internal(_) => "internal server error".to_owned(),
+            _ => self.to_string(),
+        };
+        if matches!(
+            self,
+            Self::BackendUnavailable(_)
+                | Self::BackendFailed(_)
+                | Self::Config(_)
+                | Self::Io(_)
+                | Self::Internal(_)
+        ) {
+            tracing::warn!(error = %self, "request failed");
+        }
         let body = ErrorEnvelope {
             error: ErrorBody {
-                message: self.to_string(),
+                message: public_message,
                 kind,
                 param: None,
                 code,

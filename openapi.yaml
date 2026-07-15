@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Qwen3-TTS C++ Gateway
-  version: 0.1.0
-  description: OpenAI-style speech API backed by qwen3-tts.cpp CLI.
+  version: 0.2.0
+  description: OpenAI-style speech API backed by a persistent qwen3-tts.cpp worker.
 servers:
   - url: http://127.0.0.1:8000
 components:
@@ -48,8 +48,8 @@ paths:
     get:
       security: []
       responses:
-        '200': { description: Runtime and model files are ready }
-        '503': { description: Required runtime artifact is missing }
+        '200': { description: Runtime files and the persistent worker are ready; response includes queue metrics }
+        '503': { description: Required runtime artifact is missing or the worker is unavailable }
   /v1/models:
     get:
       responses:
@@ -68,7 +68,20 @@ paths:
               $ref: '#/components/schemas/SpeechRequest'
       responses:
         '200':
-          description: Generated audio
+          description: Generated audio. PCM at speed 1 uses chunked 24 kHz mono signed 16-bit little-endian transport after synthesis completes; encoded formats are buffered.
+          headers:
+            x-tts-backend:
+              schema: { type: string, const: qwen3-tts.cpp-worker }
+            x-tts-streaming:
+              schema: { type: string, enum: [pcm, buffered] }
+            x-tts-queue-wait-ms:
+              schema: { type: integer, minimum: 0 }
+            x-tts-synthesis-ms:
+              schema: { type: integer, minimum: 0 }
+            x-tts-sample-rate:
+              schema: { type: integer, const: 24000 }
+            x-tts-sample-count:
+              schema: { type: integer, minimum: 0 }
           content:
             audio/wav: {}
             audio/mpeg: {}

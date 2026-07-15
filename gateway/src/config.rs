@@ -11,7 +11,8 @@ pub struct Config {
     pub api_key: Option<String>,
     pub model_id: String,
     pub language: String,
-    pub cli_path: PathBuf,
+    pub worker_path: PathBuf,
+    pub worker_socket: PathBuf,
     pub model_dir: PathBuf,
     pub tts_model_file: String,
     pub tokenizer_model_file: String,
@@ -22,15 +23,16 @@ pub struct Config {
     pub max_text_chars: usize,
     pub max_reference_bytes: usize,
     pub max_reference_seconds: f64,
-    pub max_concurrent_jobs: usize,
     pub queue_timeout: Duration,
     pub request_timeout: Duration,
+    pub worker_connect_timeout: Duration,
+    pub worker_max_frame_bytes: usize,
+    pub worker_queue_capacity: usize,
     pub threads: usize,
     pub default_temperature: f32,
     pub default_top_k: u32,
     pub default_max_tokens: u32,
     pub default_repetition_penalty: f32,
-    pub low_mem: bool,
     pub cors_allow_origin: Option<String>,
 }
 
@@ -62,12 +64,6 @@ impl Config {
         let max_reference_bytes = max_reference_mb
             .checked_mul(1024 * 1024)
             .ok_or_else(|| AppError::Config("MAX_REFERENCE_MB is too large".into()))?;
-        let max_concurrent_jobs = parse_env::<usize>("MAX_CONCURRENT_JOBS", 1)?;
-        if max_concurrent_jobs == 0 {
-            return Err(AppError::Config(
-                "MAX_CONCURRENT_JOBS must be greater than zero".into(),
-            ));
-        }
         let max_text_chars = parse_env::<usize>("MAX_TEXT_CHARS", 2000)?;
         if max_text_chars == 0 {
             return Err(AppError::Config(
@@ -87,9 +83,63 @@ impl Config {
         }
         let queue_timeout_secs = parse_env::<u64>("QUEUE_TIMEOUT_SECS", 60)?;
         let request_timeout_secs = parse_env::<u64>("REQUEST_TIMEOUT_SECS", 1800)?;
-        if queue_timeout_secs == 0 || request_timeout_secs == 0 {
+        let worker_connect_timeout_secs = parse_env::<u64>("WORKER_CONNECT_TIMEOUT_SECS", 5)?;
+        if queue_timeout_secs == 0 || request_timeout_secs == 0 || worker_connect_timeout_secs == 0
+        {
             return Err(AppError::Config(
-                "queue and request timeouts must be greater than zero".into(),
+                "queue, request, and worker connect timeouts must be greater than zero".into(),
+            ));
+        }
+        let queue_timeout_ms = queue_timeout_secs
+            .checked_mul(1000)
+            .ok_or_else(|| AppError::Config("QUEUE_TIMEOUT_SECS is too large".into()))?;
+        if queue_timeout_ms > u32::MAX as u64 {
+            return Err(AppError::Config(
+                "QUEUE_TIMEOUT_SECS exceeds the worker protocol limit".into(),
+            ));
+        }
+        let worker_max_frame_bytes = parse_env::<usize>("WORKER_MAX_FRAME_BYTES", 1024 * 1024)?;
+        if !(8192..=16 * 1024 * 1024).contains(&worker_max_frame_bytes) {
+            return Err(AppError::Config(
+                "WORKER_MAX_FRAME_BYTES must be between 8192 and 16777216".into(),
+            ));
+        }
+        let worker_queue_capacity = parse_env::<usize>("WORKER_QUEUE_CAPACITY", 8)?;
+        if !(1..=1024).contains(&worker_queue_capacity) {
+            return Err(AppError::Config(
+                "WORKER_QUEUE_CAPACITY must be between 1 and 1024".into(),
+            ));
+        }
+        let worker_pcm_chunk_samples = parse_env::<usize>("WORKER_PCM_CHUNK_SAMPLES", 4096)?;
+        let worker_pcm_frame_bytes = worker_pcm_chunk_samples
+            .checked_mul(2)
+            .ok_or_else(|| AppError::Config("WORKER_PCM_CHUNK_SAMPLES is too large".into()))?;
+        if worker_pcm_chunk_samples == 0 || worker_pcm_frame_bytes > worker_max_frame_bytes {
+            return Err(AppError::Config(
+                "WORKER_PCM_CHUNK_SAMPLES must fit within WORKER_MAX_FRAME_BYTES".into(),
+            ));
+        }
+        let worker_max_reference_samples =
+            parse_env::<u64>("WORKER_MAX_REFERENCE_SAMPLES", 720_000)?;
+        let required_reference_samples = (max_reference_seconds * 24_000.0).ceil() as u64;
+        if worker_max_reference_samples == 0
+            || worker_max_reference_samples < required_reference_samples
+            || worker_max_reference_samples > u32::MAX as u64
+        {
+            return Err(AppError::Config(
+                "WORKER_MAX_REFERENCE_SAMPLES must cover MAX_REFERENCE_SECONDS and fit the protocol"
+                    .into(),
+            ));
+        }
+        let worker_max_text_bytes = parse_env::<usize>("WORKER_MAX_TEXT_BYTES", 8192)?;
+        let required_text_bytes = max_text_chars
+            .checked_mul(4)
+            .ok_or_else(|| AppError::Config("MAX_TEXT_CHARS is too large".into()))?;
+        if worker_max_text_bytes < required_text_bytes || worker_max_text_bytes > u32::MAX as usize
+        {
+            return Err(AppError::Config(
+                "WORKER_MAX_TEXT_BYTES must cover worst-case UTF-8 input and fit the protocol"
+                    .into(),
             ));
         }
 
@@ -123,7 +173,14 @@ impl Config {
                 .filter(|value| !value.is_empty()),
             model_id,
             language,
-            cli_path: PathBuf::from(value("QWEN3_TTS_CLI", "/usr/local/bin/qwen3-tts-cli")),
+            worker_path: PathBuf::from(value(
+                "QWEN3_TTS_WORKER",
+                "/usr/local/bin/qwen3-tts-worker",
+            )),
+            worker_socket: PathBuf::from(value(
+                "QWEN3_TTS_WORKER_SOCKET",
+                "/tmp/tts-gateway/qwen3-tts-worker.sock",
+            )),
             model_dir: PathBuf::from(value("MODEL_DIR", "/models")),
             tts_model_file,
             tokenizer_model_file,
@@ -134,15 +191,16 @@ impl Config {
             max_text_chars,
             max_reference_bytes,
             max_reference_seconds,
-            max_concurrent_jobs,
             queue_timeout: Duration::from_secs(queue_timeout_secs),
             request_timeout: Duration::from_secs(request_timeout_secs),
+            worker_connect_timeout: Duration::from_secs(worker_connect_timeout_secs),
+            worker_max_frame_bytes,
+            worker_queue_capacity,
             threads,
             default_temperature,
             default_top_k,
             default_max_tokens,
             default_repetition_penalty,
-            low_mem: parse_bool("LOW_MEM", false)?,
             cors_allow_origin: env::var("CORS_ALLOW_ORIGIN")
                 .ok()
                 .map(|value| value.trim().to_owned())
@@ -156,6 +214,20 @@ impl Config {
 
     pub fn tokenizer_model_path(&self) -> PathBuf {
         self.model_dir.join(&self.tokenizer_model_file)
+    }
+
+    pub fn language_id(&self) -> u32 {
+        match self.language.as_str() {
+            "en" => 2050,
+            "de" => 2053,
+            "es" => 2054,
+            "zh" => 2055,
+            "ja" => 2058,
+            "fr" => 2061,
+            "ko" => 2064,
+            "ru" => 2069,
+            _ => unreachable!("language was validated in Config::from_env"),
+        }
     }
 
     pub fn cors_layer(&self) -> Result<CorsLayer, AppError> {
@@ -222,16 +294,5 @@ where
             .parse()
             .map_err(|error| AppError::Config(format!("invalid {name}: {error}"))),
         Err(_) => Ok(default),
-    }
-}
-
-fn parse_bool(name: &str, default: bool) -> Result<bool, AppError> {
-    match env::var(name) {
-        Err(_) => Ok(default),
-        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => Ok(true),
-            "0" | "false" | "no" | "off" => Ok(false),
-            _ => Err(AppError::Config(format!("invalid boolean {name}"))),
-        },
     }
 }
