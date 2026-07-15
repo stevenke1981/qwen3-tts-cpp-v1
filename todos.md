@@ -26,10 +26,13 @@
 - [ ] Complete RAM, VRAM, cold-start, and perceptual quality benchmarking. Preliminary CLI measurements are recorded in `test.md`.
 
 ## V2
-- [ ] Add persistent C++ worker/server.
-- [ ] Keep model loaded between requests.
-- [ ] Add streaming PCM response.
-- [ ] Add cancellation and metrics.
+- [x] Add persistent C++ worker/server.
+- [x] Keep model loaded between requests.
+- [x] Add a bounded request queue with one inference thread.
+- [x] Add chunked PCM transport and queue health metrics.
+- [x] Supervise the worker and gateway in CPU/CUDA runtime images.
+- [ ] Add in-flight cancellation when upstream exposes a safe cancellation hook.
+- [ ] Add generation-time PCM streaming when upstream exposes incremental vocoder output.
 - [ ] Add robust text chunking for long-form speech.
 - [ ] Add optional watermark/disclosure metadata.
 - [ ] Evaluate CustomVoice and VoiceDesign C++ support.

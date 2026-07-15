@@ -1,4 +1,4 @@
-# Qwen3-TTS C++ Docker Gateway V1
+# Qwen3-TTS C++ Docker Gateway V2
 
 這是一套依照 `whisper.cpp + Rust Gateway` 包裝思路設計的 **Qwen3-TTS 本地語音合成開發包**：
 
@@ -7,18 +7,22 @@ Client
   │ OpenAI-style HTTP API
   ▼
 Rust Axum Gateway
-  ├─ API Key / limits / queue / validation
+  ├─ API Key / limits / validation
   ├─ named voices / temporary reference audio
-  └─ FFmpeg output conversion
+  ├─ streaming PCM body / FFmpeg output conversion
+  └─ local versioned binary protocol
   ▼
-qwen3-tts.cpp CLI (GGML/GGUF)
+Persistent C++ Worker
+  ├─ bounded request queue / single inference thread
+  ├─ model loaded once per container
+  └─ bounded PCM frames
   ▼
 Qwen3-TTS 0.6B Base + 12Hz tokenizer
 ```
 
 > `whisper.cpp` 本身只能做 ASR，不能產生語音。本專案使用相同的 GGML/GGUF、C++、CPU/GPU 本地推論理念，實際 TTS 後端是社群 `qwen3-tts.cpp`。
 
-## V1 功能
+## V2 功能
 
 - C++17 / GGML / GGUF 推論，runtime image 不含 Python 或 PyTorch。
 - `POST /v1/audio/speech`，接近 OpenAI Audio Speech API。
@@ -27,16 +31,21 @@ Qwen3-TTS 0.6B Base + 12Hz tokenizer
 - WAV、MP3、Opus、AAC、FLAC、24 kHz mono PCM。
 - 0.25×–4×輸出速度後處理。
 - CPU/OpenBLAS 與 NVIDIA CUDA Docker Image。
-- API Key、文字/檔案/時長限制、單工佇列、逾時、隨機暫存路徑。
+- C++ 常駐 worker、bounded queue、單工 inference、queue timeout 與健康指標。
+- Gateway admission 覆蓋 multipart upload/normalization；bounded response
+  channel 會中止停止讀取的 client，避免占滿 queue permits。
+- 24 kHz mono PCM chunked HTTP body；其他格式透過 FFmpeg buffered conversion。
+- API Key、文字/檔案/時長限制、逾時、隨機暫存路徑。
 - non-root、read-only root filesystem、tmpfs、capabilities drop。
 - OpenAPI、CI、Shell/PowerShell scripts、k6 smoke test。
 
 ## 重要限制
 
-1. 選用的社群 C++ 後端目前是 **CLI**，每次請求會啟動一次程序並重新載入模型，因此第一個版本偏向離線、低併發服務，不是真正的低延遲 streaming server。
-2. V1 聚焦 `Qwen3-TTS-12Hz-0.6B-Base` 與聲音複製；官方 CustomVoice、VoiceDesign 等模型的完整能力並未假裝成已支援。
-3. Docker build 預設固定上游 commit `b9763a1af4e6f9de2ffabda0613e398727ab318e`，升級前必須重新建置並執行 CPU/CUDA 驗證。
-4. 此開發包不內含社群 C++ runtime 原始碼；該上游在固定版本尚未提供明確 LICENSE，因此產生的映像僅供本機驗證，不可發布或再散布。
+1. V2 已避免每次請求重載模型，但固定上游的 `synthesize` 仍在 transformer 與 vocoder 完成後才回傳完整 waveform。因此目前是「合成完成後的 bounded PCM chunk transport」，不是 generation-time streaming，也不降低 first-audio latency。
+2. Client disconnect 可停止下游傳輸，但固定上游沒有安全的 in-flight cancellation hook；已開始的合成仍會完成後才處理下一個 queued request。
+3. V2 聚焦 `Qwen3-TTS-12Hz-0.6B-Base` 與聲音複製；官方 CustomVoice、VoiceDesign 等模型的完整能力並未假裝成已支援。
+4. Docker build 預設固定上游 commit `b9763a1af4e6f9de2ffabda0613e398727ab318e`，升級前必須重新建置並執行 CPU/CUDA 驗證。
+5. 此開發包不內含社群 C++ runtime 原始碼；該上游在固定版本尚未提供明確 LICENSE，因此產生的映像僅供本機驗證，不可發布或再散布。
 
 ## 需求
 
@@ -115,16 +124,16 @@ docker compose -f compose.cuda.yml logs -f
 
 ```powershell
 wslc build -f docker/model-tools.Dockerfile -t qwen3-tts-model-tools:v1 .
-wslc build -f docker/app.cpu.Dockerfile -t qwen3-tts-cpp:v1-cpu .
-wslc build -f docker/app.cuda.Dockerfile -t qwen3-tts-cpp:v1-cuda .
-wslc image inspect qwen3-tts-cpp:v1-cpu
-wslc image inspect qwen3-tts-cpp:v1-cuda
+wslc build -f docker/app.cpu.Dockerfile -t qwen3-tts-cpp:v2-cpu .
+wslc build -f docker/app.cuda.Dockerfile -t qwen3-tts-cpp:v2-cuda .
+wslc image inspect qwen3-tts-cpp:v2-cpu
+wslc image inspect qwen3-tts-cpp:v2-cuda
 ```
 
 GPU passthrough smoke：
 
 ```powershell
-wslc run --rm --gpus all qwen3-tts-cpp:v1-cuda nvidia-smi
+wslc run --rm --gpus all qwen3-tts-cpp:v2-cuda nvidia-smi
 ```
 
 WSLC 仍為預覽功能；Compose 的 `read_only`、`cap_drop` 等部署限制仍應在
@@ -149,6 +158,22 @@ Invoke-WebRequest `
   -ContentType "application/json" `
   -Body $Body `
   -OutFile speech.wav
+```
+
+若需要直接接收 chunked PCM，請將 `response_format` 設為 `pcm` 且
+`speed=1.0`。回應為 24 kHz、mono、signed 16-bit little-endian raw PCM，並含：
+
+- `x-tts-backend: qwen3-tts.cpp-worker`
+- `x-tts-streaming: pcm`
+- `x-tts-queue-wait-ms`、`x-tts-synthesis-ms`
+- `x-tts-sample-rate`、`x-tts-sample-count`
+
+驗證 bounded queue：
+
+```powershell
+$env:BASE_URL = "http://127.0.0.1:8000"
+$env:API_KEY = "change-me"
+.\scripts\v2-worker-queue-smoke.ps1 -Concurrency 2
 ```
 
 ## 6. 使用固定的授權聲音
@@ -184,7 +209,9 @@ curl http://127.0.0.1:8000/v1/audio/voice-clones \
 
 ```text
 qwen3-tts-cpp-v1/
+├─ cpp/                      常駐 worker、protocol 與 model-free tests
 ├─ gateway/                  Rust Axum API
+├─ docs/                     Worker protocol contract
 ├─ docker/                   CPU、CUDA、模型工具 Image
 ├─ models/                   GGUF 模型掛載點
 ├─ voices/                   授權參考聲音
@@ -200,6 +227,8 @@ qwen3-tts-cpp-v1/
 └─ final.md
 ```
 
-## V2 建議
+## 下一步
 
-V2 應直接在 C++ 層加入常駐模型 worker/server，提供 request queue 與 streaming PCM chunks，避免每個請求重新載入模型。完成該層之前，不建議把本版宣稱為即時 TTS。
+下一階段需要在固定上游加入可取消的 generation API 與 incremental vocoder
+callback，才能把目前的 PCM transport streaming 提升為真正降低 first-audio
+latency 的 generation-time streaming。現階段不應把服務宣稱為即時 TTS。

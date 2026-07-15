@@ -7,8 +7,8 @@ services:
         CUDA_VERSION: ${CUDA_VERSION:-12.8.1}
         QWEN3_TTS_CPP_REPO: ${QWEN3_TTS_CPP_REPO:-https://github.com/predict-woo/qwen3-tts.cpp.git}
         QWEN3_TTS_CPP_REF: ${QWEN3_TTS_CPP_REF:-b9763a1af4e6f9de2ffabda0613e398727ab318e}
-    image: qwen3-tts-cpp:v1-cuda
-    container_name: qwen3-tts-cpp-cuda
+    image: qwen3-tts-cpp:v2-cuda
+    container_name: qwen3-tts-cpp-v2-cuda
     env_file:
       - .env
     ports:

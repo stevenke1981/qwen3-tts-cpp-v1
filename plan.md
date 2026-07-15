@@ -26,9 +26,13 @@
 - 明確標記 upstream、授權與非 streaming 限制。
 
 ## V2
-- Fork/pin C++ runtime。
-- 將 pipeline 物件常駐記憶體。
-- Unix socket 或本機 HTTP worker protocol。
-- Streaming PCM/WAV chunks。
-- 可取消工作、metrics、warmup、GPU memory telemetry。
+- [x] Fork/pin C++ runtime。
+- [x] 將 pipeline 物件常駐記憶體。
+- [x] Versioned Unix socket worker protocol。
+- [x] Bounded request queue 與單工 inference thread。
+- [x] Streaming PCM transport chunks 與 gateway backpressure。
+- [x] Health queue metrics 與 startup supervision。
+- [ ] 上游支援中斷後，加入 in-flight synthesis cancellation。
+- [ ] 上游支援增量 decoder 後，加入 generation-time PCM streaming。
+- [ ] Warmup 與 GPU memory telemetry。
 - CustomVoice / VoiceDesign adapters，前提是 C++ runtime 完整支援。

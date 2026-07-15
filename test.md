@@ -16,6 +16,16 @@ cargo test
 cargo build --release
 ```
 
+## C++ worker protocol
+
+The CPU/CUDA builder runs the model-free protocol test with warnings denied:
+
+```bash
+cmake -S cpp -B build -DQWEN3_TTS_SOURCE_DIR=/src/qwen3-tts.cpp
+cmake --build build --target qwen3-tts-worker qwen3-tts-cli test_worker_protocol
+ctest --test-dir build --output-on-failure
+```
+
 ## Model preparation
 
 ```bash
@@ -39,7 +49,10 @@ docker compose -f compose.cpu.yml logs --tail=200
 
 Acceptance:
 - Ready endpoint returns 200.
+- Ready endpoint exposes live worker queue state.
 - Speech endpoint creates a non-empty playable WAV.
+- Two concurrent PCM requests observe one active and one queued job.
+- Multiple requests produce exactly one persistent model-load log marker.
 - Container runs as UID 10001.
 - Root filesystem is read-only.
 - Invalid API key returns 401.
@@ -68,7 +81,7 @@ docker compose -f compose.cuda.yml logs -f
 Acceptance:
 - GGML logs select CUDA rather than CPU.
 - Output is valid and perceptually comparable to CPU.
-- VRAM returns near baseline after the per-request CLI exits.
+- Model remains loaded and is reused by subsequent requests.
 
 ## Format matrix
 Test wav, mp3, opus, aac, flac, pcm and speeds 0.25, 0.5, 1.0, 2.0, 4.0.
@@ -79,9 +92,63 @@ Test wav, mp3, opus, aac, flac, pcm and speeds 0.25, 0.5, 1.0, 2.0, 4.0.
 k6 run -e API_KEY=change-me tests/k6-smoke.js
 ```
 
-Because V1 reloads the model per request, the objective is queue correctness and stability, not high throughput.
+V2 keeps one model instance resident and one inference job active. The objective
+is bounded queue correctness, model reuse, backpressure, and stability rather
+than unbounded throughput.
 
-## Executed verification — 2026-07-14
+For a focused two-request check:
+
+```powershell
+$env:BASE_URL = "http://127.0.0.1:8000"
+$env:API_KEY = "change-me"
+.\scripts\v2-worker-queue-smoke.ps1 -Concurrency 2
+```
+
+## Executed V2 verification — 2026-07-15
+
+### Static and unit validation
+
+- Windows-native `cargo clippy --all-targets --all-features -- -D warnings`: passed.
+- Windows-native `cargo test --all-features`: passed, 9 tests.
+- Linux release `cargo test --locked` inside both image builders: passed, 10
+  tests, including named-voice symlink escape confinement.
+- Linux C++ worker/CLI build in the WSLC CPU builder: passed.
+- C++ model-free protocol `ctest`: passed, 1/1.
+- Runtime entrypoint `sh -n`: passed.
+
+### CPU persistent worker
+
+- Final `qwen3-tts-cpp:v2-cpu` image ID:
+  `sha256:3c2e4b88aa7091feb759b8e38e98806da74b635aaf0de687762a834f510c8dd8`.
+- Readiness returned worker backend, queue capacity/depth, active state, and
+  completed request count.
+- Two sequential deterministic PCM requests returned HTTP 200 and 244,650 bytes
+  each. Request times were 20.484 s and 18.188 s.
+- Final two-request queue smoke returned HTTP 200 for both 244,650-byte PCM
+  bodies in 20.886 s and 40.266 s, observed `active=true`, and reached
+  `peak_queue_depth=1`.
+- Four completed requests produced exactly one persistent model-load log marker.
+- PCM responses reported `x-tts-backend: qwen3-tts.cpp-worker`,
+  `x-tts-streaming: pcm`, 24 kHz sample rate, and chunked transfer encoding.
+
+### Streaming boundary
+
+The worker emits bounded PCM frames and the gateway streams those frames into
+the HTTP body. The pinned upstream still returns a complete waveform only after
+synthesis, so this verification does not claim generation-time first-audio
+streaming.
+
+### CUDA persistent worker
+
+- Final `qwen3-tts-cpp:v2-cuda` image ID:
+  `sha256:ee329ef93ff0c3f1aa0d7a397a220b08fbac3b097ff6b68afd343ff0dfa9c7eb`.
+- Real deterministic PCM request returned HTTP 200, 244,650 bytes, in 7.280 s;
+  worker synthesis metadata reported 7.254 s, 24 kHz, and 122,325 samples.
+- Logs selected `CUDA0` for both `TTSTransformer` and
+  `AudioTokenizerDecoder`.
+- The persistent model load marker appeared exactly once.
+
+## Executed V1 baseline verification — 2026-07-14
 
 Environment: Windows 10, WSLC 2.9.3.0, RTX 3070 Ti 8 GB, driver 596.36.
 

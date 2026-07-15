@@ -1,3 +1,11 @@
+#![cfg_attr(
+    not(unix),
+    allow(
+        dead_code,
+        reason = "the production worker transport is Unix-only; Windows builds retain protocol tests and explicit runtime errors"
+    )
+)]
+
 mod config;
 mod error;
 mod middleware;
@@ -5,6 +13,7 @@ mod process;
 mod routes;
 mod state;
 mod types;
+mod worker;
 
 use axum::{
     Router,
