@@ -1,0 +1,106 @@
+openapi: 3.1.0
+info:
+  title: Qwen3-TTS C++ Gateway
+  version: 0.1.0
+  description: OpenAI-style speech API backed by qwen3-tts.cpp CLI.
+servers:
+  - url: http://127.0.0.1:8000
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            message: { type: string }
+            type: { type: string }
+            code: { type: string }
+    SpeechRequest:
+      type: object
+      required: [input]
+      properties:
+        model: { type: string, default: tts-1 }
+        input: { type: string }
+        voice: { type: string, default: default }
+        response_format:
+          type: string
+          enum: [wav, mp3, opus, aac, flac, pcm]
+          default: wav
+        speed: { type: number, minimum: 0.25, maximum: 4.0, default: 1.0 }
+        temperature: { type: number, minimum: 0.0, maximum: 2.0 }
+        top_k: { type: integer, minimum: 0, maximum: 1000 }
+        max_tokens: { type: integer, minimum: 64, maximum: 32768 }
+        repetition_penalty: { type: number, minimum: 0.5, maximum: 2.0 }
+security:
+  - bearerAuth: []
+paths:
+  /health/live:
+    get:
+      security: []
+      responses:
+        '200': { description: Process is alive }
+  /health/ready:
+    get:
+      security: []
+      responses:
+        '200': { description: Runtime and model files are ready }
+        '503': { description: Required runtime artifact is missing }
+  /v1/models:
+    get:
+      responses:
+        '200': { description: Model list }
+  /v1/voices:
+    get:
+      responses:
+        '200': { description: Default and mounted named voices }
+  /v1/audio/speech:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SpeechRequest'
+      responses:
+        '200':
+          description: Generated audio
+          content:
+            audio/wav: {}
+            audio/mpeg: {}
+            audio/ogg: {}
+            audio/aac: {}
+            audio/flac: {}
+            application/octet-stream: {}
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /v1/audio/voice-clones:
+    post:
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [reference_audio, input]
+              properties:
+                reference_audio: { type: string, format: binary }
+                input: { type: string }
+                model: { type: string, default: tts-1 }
+                response_format:
+                  type: string
+                  enum: [wav, mp3, opus, aac, flac, pcm]
+                speed: { type: number, minimum: 0.25, maximum: 4.0 }
+                temperature: { type: number, minimum: 0.0, maximum: 2.0 }
+                top_k: { type: integer }
+                max_tokens: { type: integer }
+                repetition_penalty: { type: number }
+      responses:
+        '200': { description: Generated cloned-voice audio }

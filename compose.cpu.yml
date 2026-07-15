@@ -1,0 +1,32 @@
+services:
+  qwen3-tts:
+    build:
+      context: .
+      dockerfile: docker/app.cpu.Dockerfile
+      args:
+        QWEN3_TTS_CPP_REPO: ${QWEN3_TTS_CPP_REPO:-https://github.com/predict-woo/qwen3-tts.cpp.git}
+        QWEN3_TTS_CPP_REF: ${QWEN3_TTS_CPP_REF:-b9763a1af4e6f9de2ffabda0613e398727ab318e}
+    image: qwen3-tts-cpp:v1-cpu
+    container_name: qwen3-tts-cpp-cpu
+    env_file:
+      - .env
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./models:/models:ro
+      - ./voices:/voices:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=4096m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health/ready >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 5

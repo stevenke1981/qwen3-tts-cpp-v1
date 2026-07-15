@@ -1,0 +1,10 @@
+.git
+.github
+.codebase-memory
+.env
+models
+voices
+samples
+**/target
+*.zip
+*.sha256

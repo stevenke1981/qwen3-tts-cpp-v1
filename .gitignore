@@ -1,0 +1,12 @@
+.env
+models/*
+!models/README.md
+voices/*
+!voices/README.md
+samples/*.wav
+samples/*.mp3
+target/
+gateway/target/
+*.log
+.DS_Store
+.codebase-memory/
